@@ -1,0 +1,176 @@
+diff --git a/src/dvd_input.c b/src/dvd_input.c
+index 6276c25..75f88cd 100644
+--- a/src/dvd_input.c
++++ b/src/dvd_input.c
+@@ -79,6 +79,7 @@ typedef struct dvdcss_stream_cb dvdcss_stream_cb;
+ static dvdcss_t (*DVDcss_open_stream) (void *, dvdcss_stream_cb *);
+ static dvdcss_t (*DVDcss_open)  (const char *);
+ static int      (*DVDcss_close) (dvdcss_t);
++static const char *(*DVDcss_error) (dvdcss_t);
+ static int      (*DVDcss_seek)  (dvdcss_t, int, int);
+ static int      (*DVDcss_read)  (dvdcss_t, void *, int, int);
+ #define DVDCSS_SEEK_KEY (1 << 1)
+@@ -187,10 +188,16 @@ static dvd_input_t css_open(void *priv, dvd_logger_cb *logcb,
+  */
+ static int css_seek(dvd_input_t dev, int blocks)
+ {
++  int result;
+   if(!dev->dvdcss)
+     return file_seek(dev, blocks);
+   /* DVDINPUT_NOFLAGS should match the DVDCSS_NOFLAGS value. */
+-  return DVDcss_seek(dev->dvdcss, blocks, DVDINPUT_NOFLAGS);
++  result = DVDcss_seek(dev->dvdcss, blocks, DVDINPUT_NOFLAGS);
++  if(result < 0)
++    DVDReadLog(dev->priv, dev->logcb, DVD_LOGGER_LEVEL_ERROR,
++               "libdvdcss seek failed at block %d: %s", blocks,
++               DVDcss_error ? DVDcss_error(dev->dvdcss) : "no dvdcss_error detail available");
++  return result;
+ }
+ 
+ /**
+@@ -198,12 +205,21 @@ static int css_seek(dvd_input_t dev, int blocks)
+  */
+ static int css_title(dvd_input_t dev, int block)
+ {
++  int result;
+ #ifdef HAVE_DVDCSS_DVDCPXM_H
+   if (dev->stream_type == DVD_A || dev->stream_type == DVD_VR)
+-    return DVDcss_seek(dev->dvdcss, block, DVDINPUT_NOFLAGS);
++    result = DVDcss_seek(dev->dvdcss, block, DVDINPUT_NOFLAGS);
+   else
+ #endif
+-  return DVDcss_seek(dev->dvdcss, block, DVDCSS_SEEK_KEY);
++    result = DVDcss_seek(dev->dvdcss, block, DVDCSS_SEEK_KEY);
++  if(result < 0)
++    DVDReadLog(dev->priv, dev->logcb, DVD_LOGGER_LEVEL_ERROR,
++               "libdvdcss title-key seek failed at block %d: %s", block,
++               DVDcss_error ? DVDcss_error(dev->dvdcss) : "no dvdcss_error detail available");
++  else
++    DVDReadLog(dev->priv, dev->logcb, DVD_LOGGER_LEVEL_INFO,
++               "libdvdcss title-key seek returned position at block %d (result=%d; key recovery not confirmed)", block, result);
++  return result;
+ }
+ 
+ /**
+@@ -211,16 +227,26 @@ static int css_title(dvd_input_t dev, int block)
+  */
+ static int css_read(dvd_input_t dev, void *buffer, int blocks, int flags)
+ {
++  int result;
+   if(!dev->dvdcss)
+     return file_read(dev, buffer, blocks, flags);
+ #ifdef HAVE_DVDCSS_DVDCPXM_H
+   if ((dev->stream_type == DVD_A || dev->stream_type == DVD_VR) &&
+       dev->cpxm_ready)
+-    return DVDcpxm_read(dev->dvdcss, buffer, blocks, flags);
++    result = DVDcpxm_read(dev->dvdcss, buffer, blocks, flags);
++  else {
++    if (dev->stream_type == DVD_A || dev->stream_type == DVD_VR)
++      flags &= ~DVDINPUT_READ_DECRYPT;
++    result = DVDcss_read(dev->dvdcss, buffer, blocks, flags);
++  }
++#else
++  result = DVDcss_read(dev->dvdcss, buffer, blocks, flags);
+ #endif
+-  if (dev->stream_type == DVD_A || dev->stream_type == DVD_VR)
+-    flags &= ~DVDINPUT_READ_DECRYPT;
+-  return DVDcss_read(dev->dvdcss, buffer, blocks, flags);
++  if(result < 0)
++    DVDReadLog(dev->priv, dev->logcb, DVD_LOGGER_LEVEL_ERROR,
++               "libdvdcss read failed for %d blocks: %s", blocks,
++               DVDcss_error ? DVDcss_error(dev->dvdcss) : "no dvdcss_error detail available");
++  return result;
+ }
+ 
+ /**
+@@ -454,6 +480,9 @@ int dvdinput_setup(dvd_reader_t *priv, dvd_logger_cb *logcb, dvd_type_t dvda_fla
+ 
+ #ifdef __APPLE__
+   #define CSS_LIB "libdvdcss.2.dylib"
++#elif defined(__ANDROID__)
++  /* VLC's Android shared library exports the bundled libdvdcss API. */
++  #define CSS_LIB "libvlc.so"
+ #elif defined(_WIN32)
+   #define CSS_LIB "libdvdcss-2.dll"
+ #elif defined(__OS2__)
+@@ -507,6 +536,8 @@ int dvdinput_setup(dvd_reader_t *priv, dvd_logger_cb *logcb, dvd_type_t dvda_fla
+       dlsym(dvdcss_library, U_S "dvdcss_open");
+     DVDcss_close = (int (*)(dvdcss_t))
+       dlsym(dvdcss_library, U_S "dvdcss_close");
++    DVDcss_error = (const char *(*)(dvdcss_t))
++      dlsym(dvdcss_library, U_S "dvdcss_error");
+     DVDcss_seek = (int (*)(dvdcss_t, int, int))
+       dlsym(dvdcss_library, U_S "dvdcss_seek");
+     DVDcss_read = (int (*)(dvdcss_t, void*, int, int))
+diff --git a/src/dvd_reader.c b/src/dvd_reader.c
+index ed7076f..9058cb7 100644
+--- a/src/dvd_reader.c
++++ b/src/dvd_reader.c
+@@ -1518,6 +1518,14 @@ dvd_file_t *DVDOpenFile( dvd_reader_t *ctx, int titlenum,
+   }
+ }
+ 
++int64_t DVDFileTitleStartBlock( dvd_file_t *dvd_file )
++{
++  if( !dvd_file || !dvd_file->ctx || !dvd_file->ctx->rd ||
++      !dvd_file->ctx->rd->isImageFile )
++    return -1;
++  return dvd_file->lb_start;
++}
++
+ void DVDCloseFile( dvd_file_t *dvd_file )
+ {
+   dvd_reader_device_t *dvd;
+@@ -1941,6 +1949,27 @@ ssize_t DVDReadBlocks( dvd_file_t *dvd_file, int offset,
+   return (ssize_t)ret;
+ }
+ 
++/* Read the original encrypted sectors from an image/device-backed DVD. The
++ * caller can stage these bytes and let a CSS-capable playback engine decrypt
++ * them later. In particular, do not call dvdinput_title() here: title-key
++ * acquisition can require drive authentication unavailable to stream inputs. */
++ssize_t DVDReadBlocksRaw( dvd_file_t *dvd_file, int offset,
++                          size_t block_count, unsigned char *data )
++{
++  dvd_reader_t *ctx;
++
++  if( dvd_file == NULL || offset < 0 || data == NULL )
++    return -1;
++
++  ctx = dvd_file->ctx;
++  if( ctx->rd->isImageFile )
++    return (ssize_t)DVDReadBlocksUDF( dvd_file, (uint32_t)offset,
++                                     block_count, data, DVDINPUT_NOFLAGS );
++
++  return (ssize_t)DVDReadBlocksPath( dvd_file, (unsigned int)offset,
++                                    block_count, data, DVDINPUT_NOFLAGS );
++}
++
+ int32_t DVDFileSeek( dvd_file_t *dvd_file, int32_t offset )
+ {
+   /* Check arguments. */
+diff --git a/src/dvdread/dvd_reader.h b/src/dvdread/dvd_reader.h
+index f37c35e..4523fbf 100644
+--- a/src/dvdread/dvd_reader.h
++++ b/src/dvdread/dvd_reader.h
+@@ -268,6 +268,9 @@ DVDREAD_API int DVDFileStat(dvd_reader_t *, int, dvd_read_domain_t, dvd_stat_t *
+  * dvd_file = DVDOpenFile(dvd, titlenum, domain); */
+ DVDREAD_API dvd_file_t *DVDOpenFile( dvd_reader_t *, int, dvd_read_domain_t );
+ 
++/** Return the first physical DVD sector for an image-backed file, or -1. */
++DVDREAD_API int64_t DVDFileTitleStartBlock( dvd_file_t * );
++
+ /**
+  * Closes a file and frees the associated structure.
+  *
+@@ -294,6 +297,10 @@ DVDREAD_API void DVDCloseFile( dvd_file_t * );
+  */
+ DVDREAD_API ssize_t DVDReadBlocks( dvd_file_t *, int, size_t, unsigned char * );
+ 
++/** Read DVD blocks without applying CSS decryption. Useful when preserving the
++ * original encrypted VOB sectors for a later CSS-capable playback engine. */
++DVDREAD_API ssize_t DVDReadBlocksRaw( dvd_file_t *, int, size_t, unsigned char * );
++
+ /**
+  * Seek to the given position in the file.  Returns the resulting position in
+  * bytes from the beginning of the file.  The seek position is only used for
